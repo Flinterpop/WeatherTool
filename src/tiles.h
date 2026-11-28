@@ -46,6 +46,26 @@ public:
     Gdiplus::Bitmap* Peek(const std::wstring& key);   // cached only, never queues
     void TakeDone();                                    // on WM_APP_TILES
 
+    // A part of a tile: the tile cut n x n, column i, row j (n = 1: all of it).
+    struct Part {
+        int n = 1, i = 0, j = 0;
+    };
+    // UI thread, during a paint: `part` of the cached tile `key` as it is
+    // drawn, w x h pixels (the whole tile n w x n h) with `matrix` applied
+    // (null: none), made once and kept so each later paint only copies it
+    // pixel for pixel; `look` names the matrix, so a change of theme makes
+    // the copy again. Null when the tile is not here or w or h is over
+    // kMaxReadySide: draw the tile itself then. Copies go least recently
+    // drawn first past kMaxReadyBytes, never one drawn in this paint or the
+    // last. A paint spends at most kReadyBudgetMs making copies: past it Ready
+    // returns null and ReadyDeferred says so, so the map is painted again to
+    // make the rest.
+    Gdiplus::Bitmap* Ready(const std::wstring& key, Part part, int w, int h, int look, const Gdiplus::ColorMatrix* matrix);
+    Gdiplus::Bitmap* ReadyAny(const std::wstring& key, int look);   // the whole tile's copy there is, any size; never makes one
+    bool ReadyDeferred() const { return deferred_; }
+    static constexpr int kMaxReadySide = 2048;
+    static constexpr double kReadyBudgetMs = 10.0;
+
     void RequestFrames(radar::Source source, bool satellite);   // the radar frame list (+ the satellite's latest)
     bool TakeFrames(radar::Frames& out, std::wstring& err);
 
@@ -71,8 +91,19 @@ private:
         std::unique_ptr<Gdiplus::Bitmap> bmp;
         uint64_t used = 0;
     };
+    struct ReadyCopy {   // a tile, or part of one, as drawn: see Ready
+        std::unique_ptr<Gdiplus::Bitmap> bmp;
+        std::wstring tile;                  // its cache_ key
+        int      w = 0, h = 0, look = -1;
+        uint64_t gen = 0;                   // the paint that last drew it
+    };
     static constexpr size_t kMaxJobs   = 256;
     static constexpr size_t kMaxCached = 240;   // ~60 MB of 256 px tiles at most
+    static constexpr size_t kMaxReadyBytes = 192u * 1024u * 1024u;   // tiles as drawn, besides
+
+    void DropReady(const std::wstring& tile);   // its copies: the tile is going or replaced
+    void EvictReady();
+    std::unordered_map<std::wstring, ReadyCopy>::iterator EraseReady(std::unordered_map<std::wstring, ReadyCopy>::iterator it);
 
     void Run();
     bool Fetch(const Job& job, std::string& bytes, std::wstring& err);
@@ -112,7 +143,11 @@ private:
     std::deque<ULONGLONG>   radarTimes_;         // worker only
 
     std::unordered_map<std::wstring, Cached> cache_;   // UI thread only
+    std::unordered_map<std::wstring, ReadyCopy> ready_;   // UI thread only: by tile key, plus "|n,i,j" for a part
     uint64_t useClock_ = 0;
+    size_t   readyBytes_ = 0;   // of all the copies in ready_
+    double   readyMs_ = 0.0;    // spent making them in this paint
+    bool     deferred_ = false; // and some were left for the next
 };
 
 } // namespace wt

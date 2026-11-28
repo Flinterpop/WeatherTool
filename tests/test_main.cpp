@@ -745,6 +745,48 @@ void TestShapes() {
         for (double v : { 1.0, 2.0, 3.0, 4.0 }) { ShpBuilder::F64(mp, v); }
         m.Record(mp);
         CHECK(Parse(m.Done(), L, err) && L.kind == Kind::Point && L.records.size() == 1 && L.Points() == 2 && Near(L.xy[3], 4.0));
+        const Layer same = Simplify(L, 10.0f);   // points are never thinned
+        CHECK(same.Points() == 2 && same.records.size() == 1);
+        BuildLods(L);
+        CHECK(L.lods.empty() && &ForZoom(L, 5) == &L);
+    }
+    {   // Simplify: points within tol of the last kept go, the last always stays
+        ShpBuilder b(3);
+        b.Poly(3, { { { 0, 0 }, { 0.1, 0 }, { 0.2, 0 }, { 5, 0 }, { 5.05, 0 } }, { { 0, 0 }, { 0.5, 0.5 } } });
+        b.Poly(3, { { { 9, 9 }, { 9.2, 9.1 } } });   // under tol across: the record goes too
+        b.Poly(3, { { { 20, 0 }, { 30, 0 } } });
+        CHECK(Parse(b.Done(), L, err));
+        const Layer s = Simplify(L, 1.0f);
+        CHECK(s.records.size() == 2 && s.parts.size() == 2 && s.Points() == 5);
+        CHECK(s.records[0].partCount == 1 && s.parts[0].count == 3 && Near(s.xy[2], 5.0) && Near(s.xy[4], 5.05));
+        CHECK(s.records[1].firstPart == 1 && s.parts[1].first == 3 && Near(s.xy[6], 20.0) && Near(s.xy[8], 30.0));
+        CHECK(Near(s.records[1].box.x1, 30.0) && s.lods.empty());
+    }
+    {   // rings: a hole under tol goes; a ring left with three points goes; the rest stay closed
+        ShpBuilder b(5);
+        b.Poly(5, { { { 0, 0 }, { 0, 10 }, { 10, 10 }, { 10, 0 }, { 0, 0 } }, { { 2, 2 }, { 2.5, 2 }, { 2.5, 2.5 }, { 2, 2 } } });
+        b.Poly(5, { { { 20, 0 }, { 22, 0 }, { 22.1, 0.1 }, { 20, 0 } } });
+        CHECK(Parse(b.Done(), L, err));
+        const Layer s = Simplify(L, 1.0f);
+        CHECK(s.records.size() == 1 && s.records[0].partCount == 1 && s.Points() == 5);
+        CHECK(Near(s.xy[0], s.xy[8]) && Near(s.xy[1], s.xy[9]));
+    }
+    {   // BuildLods: a thousand points along a degree are a dozen far out, most of them close in
+        ShpBuilder b(3);
+        std::vector<std::pair<double, double>> line;
+        for (int k = 0; k <= 1000; ++k) { line.emplace_back(-75.0 + k * 0.001, 45.0); }
+        b.Poly(3, { line });
+        CHECK(Parse(b.Done(), L, err));
+        ToMercator(L);
+        BuildLods(L);
+        CHECK(L.lods.size() == kLodCount && kLodCount == 4);
+        CHECK(&ForZoom(L, 3) == &L.lods[0] && &ForZoom(L, 4) == &L.lods[1] && &ForZoom(L, 5) == &L.lods[1] && &ForZoom(L, 9) == &L.lods[3]);
+        const size_t out = ForZoom(L, kLodMinZoom).Points(), in = ForZoom(L, kLodMaxZoom).Points();
+        CHECK(out >= 2 && out < 20 && in > 300 && in < L.Points());
+        CHECK(&ForZoom(L, kLodMaxZoom + 1) == &L && &ForZoom(L, kLodMinZoom - 1) == &L);
+        const Layer& z3 = ForZoom(L, kLodMinZoom);
+        CHECK(Near(z3.xy[0], L.xy[0], 1e-9) && Near(z3.xy[z3.xy.size() - 2], L.xy[L.xy.size() - 2], 1e-9));   // the ends stay
+        for (int z = kLodMinZoom; z < kLodMaxZoom; ++z) { CHECK(ForZoom(L, z).Points() <= ForZoom(L, z + 1).Points()); }
     }
     // What is refused, each with a reason.
     CHECK(!Parse("not a shapefile", L, err) && !err.empty());

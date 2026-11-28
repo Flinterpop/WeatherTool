@@ -42,12 +42,22 @@ struct Part {
     uint32_t count = 0;
 };
 
+// Zooms with a simplified copy of a layer to draw (BuildLods): farther out,
+// a 1:1M road layer's million points are mostly under a pixel apart. Every
+// other zoom has one, used there and a zoom farther out: a copy for each zoom
+// held ~50 MB for seven real layers (measured 28 Nov 2026).
+constexpr int kLodMinZoom = 3;
+constexpr int kLodMaxZoom = 9;
+constexpr int kLodStep    = 2;
+constexpr size_t kLodCount = (kLodMaxZoom - kLodMinZoom) / kLodStep + 1;
+
 struct Layer {
     Kind kind = Kind::Line;
     std::vector<float>  xy;        // lon, lat, lon, lat, ...
     std::vector<Part>   parts;
     std::vector<Record> records;
     Box    box;                    // of everything
+    std::vector<Layer>  lods;      // after BuildLods: for zooms kLodMinZoom, + kLodStep, .. kLodMaxZoom; empty for points
     size_t Points() const { return xy.size() / 2; }
 };
 
@@ -68,6 +78,22 @@ bool Load(const std::wstring& path, Layer& out, std::wstring& error);
 // east from 180°W, y 0..1 south from 85.05°N, latitudes beyond clamped), so
 // a paint only scales them: map pixels at zoom z are 256 * 2^z times these.
 void ToMercator(Layer& layer);
+
+// A copy of `in` with what is under `tol` (in its units) thinned out: in each
+// line and ring a point within tol each way of the last one kept is dropped
+// (the last is always kept, so rings stay closed); a line or ring under tol
+// across, or left with too few points, is dropped, and a record left with
+// nothing. Points and multipoints are copied as they are. No lods.
+Layer Simplify(const Layer& in, float tol);
+
+// layer.lods: for zooms kLodMinZoom, + kLodStep, .. kLodMaxZoom, the
+// ToMercator'd layer simplified to half a map pixel there, each made from the
+// next finer one.
+void BuildLods(Layer& layer);
+
+// What to draw at zoom z: the simplified copy for z or the next zoom in, or
+// the layer itself.
+const Layer& ForZoom(const Layer& layer, int z);
 
 // "15M_shoreline_1" from "C:\\maps\\15M_shoreline_1.shp".
 std::wstring NameOf(const std::wstring& path);

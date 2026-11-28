@@ -89,8 +89,96 @@ void TileStore::Stop() {
 }
 
 void TileStore::NewFrame() {
-    std::lock_guard<std::mutex> lock(mu_);
-    ++gen_;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++gen_;
+    }
+    readyMs_ = 0.0;
+    deferred_ = false;
+    EvictReady();   // between paints: no pointer from Ready is live
+}
+
+Gdiplus::Bitmap* TileStore::ReadyAny(const std::wstring& key, int look) {
+    const auto it = ready_.find(key);
+    if (it == ready_.end() || it->second.look != look) { return nullptr; }
+    it->second.gen = gen_;
+    return it->second.bmp.get();
+}
+
+std::unordered_map<std::wstring, TileStore::ReadyCopy>::iterator TileStore::EraseReady(
+    std::unordered_map<std::wstring, ReadyCopy>::iterator it) {
+    const size_t bytes = static_cast<size_t>(it->second.w) * static_cast<size_t>(it->second.h) * 4u;
+    assert(readyBytes_ >= bytes);
+    readyBytes_ -= bytes;
+    return ready_.erase(it);
+}
+
+void TileStore::DropReady(const std::wstring& tile) {
+    for (auto it = ready_.begin(); it != ready_.end();) {   // bounded: each pass erases or steps
+        it = it->second.tile == tile ? EraseReady(it) : std::next(it);
+    }
+}
+
+void TileStore::EvictReady() {
+    // gen_ is written only on this thread, so reading it here needs no lock.
+    for (int guard = 0; guard < 1000 && readyBytes_ > kMaxReadyBytes; ++guard) {
+        auto oldest = ready_.end();
+        for (auto it = ready_.begin(); it != ready_.end(); ++it) {
+            if (it->second.gen + 1 < gen_ && (oldest == ready_.end() || it->second.gen < oldest->second.gen)) { oldest = it; }
+        }
+        if (oldest == ready_.end()) { return; }   // all on screen: over the budget until they are not
+        (void)EraseReady(oldest);
+    }
+}
+
+Gdiplus::Bitmap* TileStore::Ready(const std::wstring& key, Part part, int w, int h, int look, const Gdiplus::ColorMatrix* matrix) {
+    assert(look >= 0 && part.n >= 1 && part.i >= 0 && part.i < part.n && part.j >= 0 && part.j < part.n);
+    if (w <= 0 || h <= 0 || w > kMaxReadySide || h > kMaxReadySide) { return nullptr; }
+    const auto tile = cache_.find(key);
+    if (tile == cache_.end() || !tile->second.bmp) { return nullptr; }
+    tile->second.used = ++useClock_;
+    const std::wstring rkey = part.n == 1 ? key
+                                          : key + L"|" + std::to_wstring(part.n) + L"," + std::to_wstring(part.i) + L"," +
+                                                std::to_wstring(part.j);
+    auto it = ready_.find(rkey);
+    if (it != ready_.end()) {
+        it->second.gen = gen_;
+        if (it->second.w == w && it->second.h == h && it->second.look == look) { return it->second.bmp.get(); }
+    }
+    if (readyMs_ >= kReadyBudgetMs) {   // this paint has made enough: the next makes this one
+        deferred_ = true;
+        return nullptr;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto out = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppPARGB);
+    if (out->GetLastStatus() != Gdiplus::Ok) { return nullptr; }
+    {
+        Gdiplus::Graphics g(out.get());
+        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);   // as the map drew tiles before
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+        Gdiplus::ImageAttributes attr;
+        attr.SetWrapMode(Gdiplus::WrapModeTileFlipXY);   // the edge pixels repeat: no faint seam between tiles
+        if (matrix != nullptr) { attr.SetColorMatrix(matrix); }
+        Gdiplus::Bitmap* src = tile->second.bmp.get();
+        // The whole tile, placed so this part of it falls on the copy: its edges blend into the parts beside it.
+        const Gdiplus::Rect to(-part.i * w, -part.j * h, part.n * w, part.n * h);
+        if (g.DrawImage(src, to, 0, 0, static_cast<INT>(src->GetWidth()), static_cast<INT>(src->GetHeight()), Gdiplus::UnitPixel,
+                        &attr) != Gdiplus::Ok) {
+            return nullptr;
+        }
+    }
+    if (it != ready_.end()) { (void)EraseReady(it); }   // at another size or look
+    ReadyCopy& rc = ready_[rkey];
+    rc.bmp = std::move(out);
+    rc.tile = key;
+    rc.w = w;
+    rc.h = h;
+    rc.look = look;
+    rc.gen = gen_;
+    readyBytes_ += static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    readyMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return rc.bmp.get();
 }
 
 Gdiplus::Bitmap* TileStore::Peek(const std::wstring& key) {
@@ -130,7 +218,11 @@ void TileStore::TakeDone() {
         posted_ = false;
     }
     for (Done& d : got) {
-        if (d.bmp) { cache_[d.key] = Cached{ std::move(d.bmp), ++useClock_ }; }
+        if (!d.bmp) { continue; }
+        Cached& c = cache_[d.key];
+        if (c.bmp) { DropReady(d.key); }   // copies of the tile it replaces
+        c.bmp = std::move(d.bmp);
+        c.used = ++useClock_;
     }
     Evict();
 }
@@ -142,6 +234,7 @@ void TileStore::Evict() {
         for (auto it = cache_.begin(); it != cache_.end(); ++it) {
             if (it->second.used < oldest->second.used) { oldest = it; }
         }
+        DropReady(oldest->first);
         cache_.erase(oldest);
     }
 }

@@ -58,6 +58,7 @@ static_assert(IDM_SHAPE0 + kShapeActions * static_cast<int>(kMaxShapeLayers) <= 
 // Shapefile layers' first colours, in the order they are handed out: strong
 // ones that stand off the radar's blues and greens and the map's pale ground.
 constexpr std::array<uint32_t, 8> kShapeColours = { 0xD62728, 0x9467BD, 0x111111, 0xFF7F0E, 0xE377C2, 0x8C564B, 0x17BECF, 0x7F7F7F };
+constexpr double kShapeSliceMs = 12.0;   // each paint's share of drawing the shapefiles afresh (shapedraw.h)
 
 constexpr UINT_PTR kUpdateTimer   = 1;
 constexpr UINT     kUpdateEveryMs = 30u * 60u * 1000u;
@@ -1679,14 +1680,31 @@ void App::DrawListRow(Graphics& g, const RectF& r, size_t i) {
 void App::EnsureBackBuffer(HDC hdc, int w, int h) {
     if (memDC_ != nullptr && w <= bufW_ && h <= bufH_) { return; }
     FreeBackBuffer();
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;   // top-down, as GDI+ lays out a bitmap
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
     memDC_  = CreateCompatibleDC(hdc);
-    memBmp_ = CreateCompatibleBitmap(hdc, w, h);
+    memBmp_ = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (memDC_ == nullptr || memBmp_ == nullptr || bits == nullptr) {
+        if (memBmp_ != nullptr) { DeleteObject(memBmp_); }
+        if (memDC_ != nullptr) { DeleteDC(memDC_); }
+        memDC_ = nullptr;
+        memBmp_ = nullptr;
+        return;
+    }
     oldBmp_ = SelectObject(memDC_, memBmp_);
+    memImage_ = std::make_unique<Bitmap>(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
     bufW_ = w;
     bufH_ = h;
 }
 
 void App::FreeBackBuffer() {
+    memImage_.reset();   // before the pixels it points at go
     if (memDC_ == nullptr) { return; }
     SelectObject(memDC_, oldBmp_);
     DeleteObject(memBmp_);
@@ -1701,10 +1719,10 @@ void App::OnPaint() {
     HDC hdc = BeginPaint(hwnd_, &ps);
     RECT rc{};
     GetClientRect(hwnd_, &rc);
-    if (rc.right > 0 && rc.bottom > 0) {
-        EnsureBackBuffer(hdc, rc.right, rc.bottom);
+    if (rc.right > 0 && rc.bottom > 0) { EnsureBackBuffer(hdc, rc.right, rc.bottom); }
+    if (rc.right > 0 && rc.bottom > 0 && memImage_ != nullptr) {
         {
-            Graphics g(memDC_);
+            Graphics g(memImage_.get());
             g.SetSmoothingMode(SmoothingModeAntiAlias);
             g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
             SolidBrush bg(theme_->bg);
@@ -1726,6 +1744,8 @@ void App::OnPaint() {
                ps.rcPaint.bottom - ps.rcPaint.top, memDC_, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
     }
     EndPaint(hwnd_, &ps);
+    // Some tiles' copies, or the shapefiles' picture, are still to make: paint again for the rest.
+    if (MapTab() && (tiles_.ReadyDeferred() || (cfg_.state.shapes && shapePainter_.Busy()))) { InvalidateMap(); }
 }
 
 void App::PaintHeader(Graphics& g) {
@@ -2343,8 +2363,88 @@ void App::PaintRadarAge(Graphics& g) {
     DrawTextClip(g, t, f, theme_->textSecondary, RectF(r.X, r.Y + (r.Height - FontPx(10.0f, scale_) * 1.35f) / 2.0f, r.Width, r.Height));
 }
 
+// How a layer's tiles are drawn: `id` names the look for TileStore::Ready,
+// `matrix` makes it (null: as they come), `attr` holds the same matrix for
+// drawing a tile straight, and `over` draws a tile scaled as it comes half a
+// pixel larger, so the seams of an opaque layer do not show.
+struct TileLook {
+    int                id = 0;
+    const ColorMatrix* matrix = nullptr;
+    ImageAttributes*   attr = nullptr;
+    bool               over = false;
+};
+enum : int { kLookMap = 0, kLookMapDark, kLookSat, kLookSatDark, kLookRadar, kLookAlerts };
+constexpr INT kTilePartPx = 1024;
+
+// Whether v is a whole number of pixels; n is it.
+static bool WholePx(REAL v, INT& n) {
+    const REAL whole = std::round(v);
+    n = static_cast<INT>(whole);
+    return std::fabs(v - whole) < 0.01f && n > 0;
+}
+
+// The part (u, v, du: fractions of its side) of tile `b`, cached as `key`,
+// into `cell`, its exact place on screen. A whole tile a whole number of
+// pixels across comes from its ready copy (made once at that size and look)
+// pixel for pixel: scaling every tile in every paint cost ~3 ms a tile at
+// 150 %, ~50 ms a layer (measured 28 Nov 2026). A stand-in, or a tile whose
+// copy waits for the next paint, is the copy there is scaled roughly (it is
+// up only until the tile itself arrives). Else the tile scaled as it comes.
+static void DrawTilePart(Graphics& g, TileStore& tiles, Bitmap* b, const std::wstring& key, const RectF& cell, REAL u, REAL v,
+                         REAL du, const TileLook& look) {
+    assert(b != nullptr && cell.Width > 0.0f && du > 0.0f && du <= 1.0f);
+    const InterpolationMode was = g.GetInterpolationMode();
+    INT side = 0;
+    if (du == 1.0f && WholePx(cell.Width, side) && std::fabs(cell.Height - cell.Width) < 0.01f) {
+        // A tile scaled up past TileStore::kMaxReadySide (an overlay closer in than its own zooms
+        // go) is copied in parts of at most kTilePartPx, only those in view.
+        INT n = 1;
+        while (side / n > kTilePartPx && side % (2 * n) == 0 && n < 64) { n *= 2; }
+        const INT ps = side / n;
+        RectF clip;
+        g.GetClipBounds(&clip);
+        // floor(x + 0.5), not lround: the same rounding either side of zero, so cells n apart stay n apart.
+        const INT x0 = static_cast<INT>(std::floor(cell.X + 0.5f)), y0 = static_cast<INT>(std::floor(cell.Y + 0.5f));
+        bool all = true;
+        g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+        for (INT j = 0; j < n && all; ++j) {
+            for (INT i = 0; i < n && all; ++i) {
+                const Rect to(x0 + i * ps, y0 + j * ps, ps, ps);
+                if (to.X >= clip.X + clip.Width || to.X + ps <= clip.X || to.Y >= clip.Y + clip.Height || to.Y + ps <= clip.Y) { continue; }
+                Bitmap* ready = tiles.Ready(key, TileStore::Part{ n, i, j }, ps, ps, look.id, look.matrix);
+                if (ready != nullptr) {
+                    g.DrawImage(ready, to, 0, 0, ps, ps, UnitPixel);
+                } else if (n > 1) {   // this part's copy waits for the next paint: roughly, from the tile
+                    const REAL bw = static_cast<REAL>(b->GetWidth()) / static_cast<REAL>(n);
+                    g.DrawImage(b, to, static_cast<INT>(bw * i), static_cast<INT>(bw * j), static_cast<INT>(bw), static_cast<INT>(bw),
+                                UnitPixel, look.attr);
+                } else {
+                    all = false;
+                }
+            }
+        }
+        g.SetInterpolationMode(was);
+        if (all) { return; }
+    }
+    g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+    if (Bitmap* any = tiles.ReadyAny(key, look.id)) {
+        const REAL aw = static_cast<REAL>(any->GetWidth());
+        g.DrawImage(any, cell, u * aw, v * aw, du * aw, du * aw, UnitPixel);
+    } else {   // nothing made yet: as it comes, smoothly unless the copies wait for the next paint
+        if (!tiles.ReadyDeferred()) { g.SetInterpolationMode(was); }
+        const REAL pad = look.over ? 0.5f : 0.0f;
+        const REAL bw = static_cast<REAL>(b->GetWidth());
+        g.DrawImage(b, RectF(cell.X, cell.Y, cell.Width + pad, cell.Height + pad), u * bw, v * bw, du * bw, du * bw, UnitPixel, look.attr);
+    }
+    g.SetInterpolationMode(was);
+}
+
+static void DrawTile(Graphics& g, TileStore& tiles, Bitmap* b, const std::wstring& key, const RectF& cell, const TileLook& look) {
+    DrawTilePart(g, tiles, b, key, cell, 0.0f, 0.0f, 1.0f, look);
+}
+
 template <typename KeyAt>
-static bool DrawStandIn(Graphics& g, TileStore& tiles, const RectF& dest, int zr, int x, int y, int maxZ, ImageAttributes* attr,
+static bool DrawStandIn(Graphics& g, TileStore& tiles, const RectF& cell, int zr, int x, int y, int maxZ, const TileLook& look,
                         KeyAt keyAt);
 
 void App::PaintMap(Graphics& g) {
@@ -2363,8 +2463,10 @@ void App::PaintMap(Graphics& g) {
     const double T = slippy::kTile * static_cast<double>(s);   // a map tile on screen
     const double cx = slippy::LonToX(cfg_.state.mapLon, z);
     const double cy = slippy::LatToY(cfg_.state.mapLat, z);
-    const double ox = r.X + r.Width / 2.0 - cx * s;   // screen = o + map px * scale
-    const double oy = r.Y + r.Height / 2.0 - cy * s;
+    // screen = o + map px * scale, o on a whole pixel: tiles are copied pixel
+    // for pixel (DrawTile), and the shapes and markers must sit on the same grid.
+    const double ox = std::round(r.X + r.Width / 2.0 - cx * s);
+    const double oy = std::round(r.Y + r.Height / 2.0 - cy * s);
     const int n = 1 << z;
     g.SetClip(r);
     g.SetInterpolationMode(InterpolationModeBilinear);
@@ -2373,10 +2475,9 @@ void App::PaintMap(Graphics& g) {
 
     // The base map; in the dark theme dimmed so it sits with the rest of the window.
     ImageAttributes dim;
-    if (theme_->dark) {
-        ColorMatrix cm = { { { 0.55f, 0, 0, 0, 0 }, { 0, 0.55f, 0, 0, 0 }, { 0, 0, 0.6f, 0, 0 }, { 0, 0, 0, 1, 0 }, { 0, 0, 0, 0, 1 } } };
-        dim.SetColorMatrix(&cm);
-    }
+    ColorMatrix cm = { { { 0.55f, 0, 0, 0, 0 }, { 0, 0.55f, 0, 0, 0 }, { 0, 0, 0.6f, 0, 0 }, { 0, 0, 0, 1, 0 }, { 0, 0, 0, 0, 1 } } };
+    if (theme_->dark) { dim.SetColorMatrix(&cm); }
+    const TileLook look{ theme_->dark ? kLookMapDark : kLookMap, theme_->dark ? &cm : nullptr, &dim, true };
     auto osmKey = [](int zz, int x, int y) {
         return L"osm_" + std::to_wstring(zz) + L"_" + std::to_wstring(x) + L"_" + std::to_wstring(y);
     };
@@ -2387,13 +2488,13 @@ void App::PaintMap(Graphics& g) {
     for (int ty = ty0; ty <= ty1 && ty - ty0 < 32; ++ty) {
         for (int tx = tx0; tx <= tx1 && tx - tx0 < 32; ++tx) {
             const int wx = slippy::WrapTile(tx, z);
-            const RectF dest(static_cast<REAL>(ox + tx * T), static_cast<REAL>(oy + ty * T),
-                             static_cast<REAL>(T) + 0.5f, static_cast<REAL>(T) + 0.5f);
-            Bitmap* b = tiles_.Get(osmKey(z, wx, ty), slippy::OsmTileUrl(z, wx, ty), false);
+            const RectF cell(static_cast<REAL>(ox + tx * T), static_cast<REAL>(oy + ty * T), static_cast<REAL>(T), static_cast<REAL>(T));
+            const std::wstring key = osmKey(z, wx, ty);
+            Bitmap* b = tiles_.Get(key, slippy::OsmTileUrl(z, wx, ty), false);
             if (b != nullptr) {
-                g.DrawImage(b, dest, 0, 0, static_cast<REAL>(b->GetWidth()), static_cast<REAL>(b->GetHeight()), UnitPixel, &dim);
+                DrawTile(g, tiles_, b, key, cell, look);
             } else {   // meanwhile, the finer tiles shrunk or a coarser one enlarged
-                (void)DrawStandIn(g, tiles_, dest, z, wx, ty, slippy::kMaxZoom, &dim, osmKey);
+                (void)DrawStandIn(g, tiles_, cell, z, wx, ty, slippy::kMaxZoom, look, osmKey);
             }
         }
     }
@@ -2438,28 +2539,25 @@ static void ForOverlayTiles(const RectF& r, double ox, double oy, double T, int 
 // tile of the layer, or returns "" where the layer has none; `maxZ` is the
 // layer's highest zoom. Returns whether anything was drawn.
 template <typename KeyAt>
-static bool DrawStandIn(Graphics& g, TileStore& tiles, const RectF& dest, int zr, int x, int y, int maxZ, ImageAttributes* attr,
+static bool DrawStandIn(Graphics& g, TileStore& tiles, const RectF& cell, int zr, int x, int y, int maxZ, const TileLook& look,
                         KeyAt keyAt) {
     assert(zr >= 0 && zr <= maxZ && x >= 0 && y >= 0);
-    auto draw = [&](Bitmap* b, const RectF& to, REAL u, REAL v, REAL du) {
-        const REAL w = static_cast<REAL>(b->GetWidth());
-        g.DrawImage(b, to, u * w, v * w, du * w, du * w, UnitPixel, attr);
-    };
     std::array<Bitmap*, 4> kids{};
+    std::array<std::wstring, 4> kidKeys{};
     size_t have = 0;
     if (zr + 1 <= maxZ) {
         for (size_t k = 0; k < kids.size(); ++k) {
-            const std::wstring key = keyAt(zr + 1, 2 * x + static_cast<int>(k % 2), 2 * y + static_cast<int>(k / 2));
-            kids[k] = key.empty() ? nullptr : tiles.Peek(key);
+            kidKeys[k] = keyAt(zr + 1, 2 * x + static_cast<int>(k % 2), 2 * y + static_cast<int>(k / 2));
+            kids[k] = kidKeys[k].empty() ? nullptr : tiles.Peek(kidKeys[k]);
             have += kids[k] != nullptr ? 1u : 0u;
         }
     }
-    const REAL hw = dest.Width / 2.0f, hh = dest.Height / 2.0f;
+    const REAL hw = cell.Width / 2.0f, hh = cell.Height / 2.0f;
     auto drawKids = [&] {
         for (size_t k = 0; k < kids.size(); ++k) {
             if (kids[k] == nullptr) { continue; }
-            const RectF to(dest.X + hw * static_cast<REAL>(k % 2), dest.Y + hh * static_cast<REAL>(k / 2), hw + 0.5f, hh + 0.5f);
-            draw(kids[k], to, 0.0f, 0.0f, 1.0f);
+            const RectF to(cell.X + hw * static_cast<REAL>(k % 2), cell.Y + hh * static_cast<REAL>(k / 2), hw, hh);
+            DrawTile(g, tiles, kids[k], kidKeys[k], to, look);
         }
     };
     if (have == kids.size()) {   // all four: the sharpest stand-in, and no overlap to double a translucent layer
@@ -2471,8 +2569,7 @@ static bool DrawStandIn(Graphics& g, TileStore& tiles, const RectF& dest, int zr
         const std::wstring key = keyAt(zr - k, p.x, p.y);
         Bitmap* b = key.empty() ? nullptr : tiles.Peek(key);
         if (b != nullptr) {
-            draw(b, RectF(dest.X, dest.Y, dest.Width + 0.5f, dest.Height + 0.5f), static_cast<REAL>(p.u0), static_cast<REAL>(p.v0),
-                 static_cast<REAL>(p.du));
+            DrawTilePart(g, tiles, b, key, cell, static_cast<REAL>(p.u0), static_cast<REAL>(p.v0), static_cast<REAL>(p.du), look);
             return true;
         }
     }
@@ -2489,6 +2586,7 @@ void App::PaintRadar(Graphics& g, const RectF& r, double ox, double oy) {
     ImageAttributes see;
     ColorMatrix am = { { { 1, 0, 0, 0, 0 }, { 0, 1, 0, 0, 0 }, { 0, 0, 1, 0, 0 }, { 0, 0, 0, 0.8f, 0 }, { 0, 0, 0, 0, 1 } } };
     see.SetColorMatrix(&am);
+    const TileLook look{ kLookRadar, &am, &see, false };
     const size_t next = (frame_ + 1) % frames_.count;
     const size_t prev = (frame_ + frames_.count - 1) % frames_.count;
     auto keyAt = [&](size_t f, int zz, int x, int y) {
@@ -2505,13 +2603,17 @@ void App::PaintRadar(Graphics& g, const RectF& r, double ox, double oy) {
     const double T = slippy::kTile * static_cast<double>(scale_);
     ForOverlayTiles(r, ox, oy, T, z, zr, [&](int x, int y, const RectF& dest) {
         if (msc && !radar::MscCovers(radar::MscLayer::Radar, zr, x, y)) { return; }   // nothing there to ask for
-        Bitmap* b = tiles_.Get(key(frame_, x, y), url(frame_, x, y), true);
-        if (b == nullptr) { b = tiles_.Peek(key(prev, x, y)); }   // still loading: the frame before
+        std::wstring k = key(frame_, x, y);
+        Bitmap* b = tiles_.Get(k, url(frame_, x, y), true);
+        if (b == nullptr) {   // still loading: the frame before
+            k = key(prev, x, y);
+            b = tiles_.Peek(k);
+        }
         if (playing_) { (void)tiles_.Get(key(next, x, y), url(next, x, y), true); }
         if (b != nullptr) {
-            g.DrawImage(b, dest, 0, 0, static_cast<REAL>(b->GetWidth()), static_cast<REAL>(b->GetHeight()), UnitPixel, &see);
-        } else if (!DrawStandIn(g, tiles_, dest, zr, x, y, maxZ, &see, [&](int zz, int sx, int sy) { return keyAt(frame_, zz, sx, sy); })) {
-            (void)DrawStandIn(g, tiles_, dest, zr, x, y, maxZ, &see, [&](int zz, int sx, int sy) { return keyAt(prev, zz, sx, sy); });
+            DrawTile(g, tiles_, b, k, dest, look);
+        } else if (!DrawStandIn(g, tiles_, dest, zr, x, y, maxZ, look, [&](int zz, int sx, int sy) { return keyAt(frame_, zz, sx, sy); })) {
+            (void)DrawStandIn(g, tiles_, dest, zr, x, y, maxZ, look, [&](int zz, int sx, int sy) { return keyAt(prev, zz, sx, sy); });
         }
     });
 }
@@ -2551,6 +2653,8 @@ void App::PaintSatellite(Graphics& g, const RectF& r, double ox, double oy) {
         for (int k = 0; k < 3; ++k) { am.m[k][k] = 0.7f; }
     }
     see.SetColorMatrix(&am);
+    // Scaled as it comes, a tile is drawn half a pixel over, as the base map's are, or the seams show through.
+    const TileLook look{ theme_->dark ? kLookSatDark : kLookSat, &am, &see, true };
     const int64_t now = SatTime(frame_);
     const int64_t next = playing_ && StepCount() > 0 ? SatTime((frame_ + 1) % StepCount()) : now;
     auto keyIn = [](int64_t t, radar::MscLayer which, int zz, int x, int y) {
@@ -2566,14 +2670,17 @@ void App::PaintSatellite(Graphics& g, const RectF& r, double ox, double oy) {
     ForOverlayTiles(r, ox, oy, T, z, zr, [&](int x, int y, const RectF& dest) {
         radar::MscLayer which{};
         if (!radar::SatFor(zr, x, y, which)) { return; }
-        Bitmap* b = tiles_.Get(key(now, which, x, y), radar::MscTileUrl(which, now, zr, x, y), true);
-        if (b == nullptr) { b = tiles_.Peek(key(now - radar::kSatStep, which, x, y)); }   // still loading: the one before
+        std::wstring k = key(now, which, x, y);
+        Bitmap* b = tiles_.Get(k, radar::MscTileUrl(which, now, zr, x, y), true);
+        if (b == nullptr) {   // still loading: the one before
+            k = key(now - radar::kSatStep, which, x, y);
+            b = tiles_.Peek(k);
+        }
         if (next != now) { (void)tiles_.Get(key(next, which, x, y), radar::MscTileUrl(which, next, zr, x, y), true); }
-        if (b != nullptr) {   // half a pixel over, as the base map does, or the seams show through
-            const RectF over(dest.X, dest.Y, dest.Width + 0.5f, dest.Height + 0.5f);
-            g.DrawImage(b, over, 0, 0, static_cast<REAL>(b->GetWidth()), static_cast<REAL>(b->GetHeight()), UnitPixel, &see);
+        if (b != nullptr) {
+            DrawTile(g, tiles_, b, k, dest, look);
         } else {
-            (void)DrawStandIn(g, tiles_, dest, zr, x, y, radar::kMscMaxZoom, &see, keyAt);
+            (void)DrawStandIn(g, tiles_, dest, zr, x, y, radar::kMscMaxZoom, look, keyAt);
         }
     });
 }
@@ -2587,6 +2694,7 @@ void App::PaintAlerts(Graphics& g, const RectF& r, double ox, double oy) {
     ImageAttributes see;
     ColorMatrix am = { { { 1, 0, 0, 0, 0 }, { 0, 1, 0, 0, 0 }, { 0, 0, 1, 0, 0 }, { 0, 0, 0, 0.45f, 0 }, { 0, 0, 0, 0, 1 } } };
     see.SetColorMatrix(&am);
+    const TileLook look{ kLookAlerts, &am, &see, false };
     auto keyAt = [](int64_t t, int zz, int x, int y) {
         if (!radar::MscCovers(radar::MscLayer::Alerts, zz, x, y)) { return std::wstring(); }
         return L"alerts_" + std::to_wstring(t) + L"_" + std::to_wstring(zz) + L"_" + std::to_wstring(x) + L"_" + std::to_wstring(y);
@@ -2594,14 +2702,18 @@ void App::PaintAlerts(Graphics& g, const RectF& r, double ox, double oy) {
     const double T = slippy::kTile * static_cast<double>(scale_);
     ForOverlayTiles(r, ox, oy, T, z, zr, [&](int x, int y, const RectF& dest) {
         if (!radar::MscCovers(radar::MscLayer::Alerts, zr, x, y)) { return; }
-        Bitmap* b = tiles_.Get(keyAt(slot, zr, x, y), radar::MscTileUrl(radar::MscLayer::Alerts, 0, zr, x, y), true);
-        if (b == nullptr) { b = tiles_.Peek(keyAt(slot - kAlertsEvery, zr, x, y)); }   // the last ones until the new ones come
+        std::wstring k = keyAt(slot, zr, x, y);
+        Bitmap* b = tiles_.Get(k, radar::MscTileUrl(radar::MscLayer::Alerts, 0, zr, x, y), true);
+        if (b == nullptr) {   // the last ones until the new ones come
+            k = keyAt(slot - kAlertsEvery, zr, x, y);
+            b = tiles_.Peek(k);
+        }
         if (b != nullptr) {
-            g.DrawImage(b, dest, 0, 0, static_cast<REAL>(b->GetWidth()), static_cast<REAL>(b->GetHeight()), UnitPixel, &see);
+            DrawTile(g, tiles_, b, k, dest, look);
             return;
         }
         for (const int64_t t : { slot, slot - kAlertsEvery }) {   // another zoom's, this period's or the last
-            if (DrawStandIn(g, tiles_, dest, zr, x, y, radar::kMscMaxZoom, &see,
+            if (DrawStandIn(g, tiles_, dest, zr, x, y, radar::kMscMaxZoom, look,
                             [&](int zz, int sx, int sy) { return keyAt(t, zz, sx, sy); })) {
                 return;
             }
@@ -2773,52 +2885,6 @@ std::wstring MenuText(const std::wstring& s) {   // a literal & doubled
     return out;
 }
 
-bool NearView(const PointF& a, const PointF& b, const RectF& v) {
-    return std::max(a.X, b.X) >= v.X && std::min(a.X, b.X) <= v.X + v.Width && std::max(a.Y, b.Y) >= v.Y &&
-           std::min(a.Y, b.Y) <= v.Y + v.Height;
-}
-
-// One line part into `path`: only the stretches near the view (GDI+ is slow
-// with, and can refuse, points far off it), and a point within a pixel of
-// the one kept before it is left out.
-void AddLinePart(GraphicsPath& path, const float* xy, uint32_t count, double sx, double oy, double world, const RectF& view,
-                 std::vector<PointF>& run) {
-    assert(xy != nullptr && world > 0.0);
-    run.clear();
-    auto flush = [&] {
-        if (run.size() >= 2) {
-            path.StartFigure();
-            path.AddLines(run.data(), static_cast<INT>(run.size()));
-        }
-        run.clear();
-    };
-    PointF prev;
-    for (uint32_t k = 0; k < count; ++k) {
-        const PointF p(static_cast<REAL>(sx + xy[2 * k] * world), static_cast<REAL>(oy + xy[2 * k + 1] * world));
-        if (k > 0 && NearView(prev, p, view)) {
-            if (run.empty()) { run.push_back(prev); }
-            if (k + 1 == count || std::fabs(p.X - run.back().X) >= 1.0f || std::fabs(p.Y - run.back().Y) >= 1.0f) { run.push_back(p); }
-        } else if (k > 0) {
-            flush();
-        }
-        prev = p;
-    }
-    flush();
-}
-
-// One polygon ring into `path`, thinned the same way; a ring under a pixel
-// across adds nothing.
-void AddRing(GraphicsPath& path, const float* xy, uint32_t count, double sx, double oy, double world, std::vector<PointF>& pts) {
-    assert(xy != nullptr && world > 0.0);
-    pts.clear();
-    for (uint32_t k = 0; k < count; ++k) {
-        const PointF p(static_cast<REAL>(sx + xy[2 * k] * world), static_cast<REAL>(oy + xy[2 * k + 1] * world));
-        if (!pts.empty() && std::fabs(p.X - pts.back().X) < 1.0f && std::fabs(p.Y - pts.back().Y) < 1.0f) { continue; }
-        pts.push_back(p);
-    }
-    if (pts.size() >= 3) { path.AddPolygon(pts.data(), static_cast<INT>(pts.size())); }
-}
-
 } // namespace
 
 std::wstring App::LoadShapeLayers() {
@@ -2832,12 +2898,14 @@ std::wstring App::LoadShapeLayers() {
 
 bool App::LoadShapeLayer(size_t index) {
     assert(index < cfg_.shapeCount);
+    shapePainter_.Drop();   // a picture under way points into the layers
     shapes::Layer& layer = shapeLayers_[index];
     if (!shapes::Load(cfg_.shapes[index].path, layer, shapeErrors_[index])) {
         layer = shapes::Layer{};
         return false;
     }
     shapes::ToMercator(layer);
+    shapes::BuildLods(layer);
     shapeErrors_[index].clear();
     return true;
 }
@@ -2982,11 +3050,13 @@ void App::OnShapeCommand(int id) {
     }
     case kShapeUp:
         if (i == 0) { return; }
+        shapePainter_.Drop();   // a picture under way points into the layers
         std::swap(cfg_.shapes[i], cfg_.shapes[i - 1]);
         std::swap(shapeLayers_[i], shapeLayers_[i - 1]);
         std::swap(shapeErrors_[i], shapeErrors_[i - 1]);
         break;
     case kShapeRemove:
+        shapePainter_.Drop();
         for (size_t j = i; j + 1 < cfg_.shapeCount; ++j) {
             cfg_.shapes[j] = std::move(cfg_.shapes[j + 1]);
             shapeLayers_[j] = std::move(shapeLayers_[j + 1]);
@@ -3006,103 +3076,61 @@ void App::OnShapeCommand(int id) {
     InvalidateMap();
 }
 
-// The layers are drawn into shapeCache_ and the picture reused while the map
-// stays put, so the radar's Play and arriving tiles cost only a copy. While
-// a drag lasts the picture slides along instead; it is drawn afresh after.
+// The layers are drawn into a picture by shapePainter_ (shapedraw.h), a
+// slice of kShapeSliceMs each paint, and kept in shapeCache_, so the radar's
+// Play and arriving tiles cost only a copy. Until the picture for this view
+// is finished, the last one is shown moved to where the map is now, and
+// scaled after a zoom; while a drag lasts it slides along, and the picture
+// for where it ends is begun after.
 void App::PaintShapes(Graphics& g, const RectF& r, double ox, double oy) {
     assert(cfg_.shapeCount <= kMaxShapeLayers);
-    const int z = cfg_.state.mapZoom;
-    const int w = static_cast<int>(r.Width), h = static_cast<int>(r.Height);
-    const double rx = ox - r.X, ry = oy - r.Y;   // the map's origin in the picture
+    ShapeView want;
+    want.z = cfg_.state.mapZoom;
+    want.scale = scale_;
+    want.w = static_cast<int>(r.Width);
+    want.h = static_cast<int>(r.Height);
+    want.ox = ox - r.X;   // the map's origin in the picture
+    want.oy = oy - r.Y;
+    want.version = shapeVersion_;
     ShapeCache& c = shapeCache_;
-    const bool same = c.bmp != nullptr && c.z == z && c.scale == scale_ && c.w == w && c.h == h && c.version == shapeVersion_;
-    if (!same || (!dragging_ && (c.ox != rx || c.oy != ry))) {
-        if (c.bmp == nullptr || c.w != w || c.h != h) {
-            c.bmp = std::make_unique<Bitmap>(w, h, PixelFormat32bppPARGB);
-            if (c.bmp->GetLastStatus() != Ok) { c = ShapeCache{}; return; }
+    const bool current = c.bmp != nullptr && (dragging_ ? c.view.SameButOrigin(want) : c.view.Same(want));
+    if (!current && !dragging_) {
+        ShapePainter& p = shapePainter_;
+        const bool going = p.Busy() && p.View().Same(want);
+        if ((going || p.Begin(ShapeJobFor(want))) && p.Continue(kShapeSliceMs)) {
+            c.bmp = p.Take();
+            c.view = want;
         }
-        Graphics cg(c.bmp.get());
-        cg.Clear(Color(0, 0, 0, 0));
-        cg.SetSmoothingMode(SmoothingModeAntiAlias);
-        cg.SetPixelOffsetMode(PixelOffsetModeHalf);
-        const double world = slippy::WorldSize(z) * static_cast<double>(scale_);   // the world across, on screen
-        const RectF local(0.0f, 0.0f, static_cast<REAL>(w), static_cast<REAL>(h));
-        for (size_t k = cfg_.shapeCount; k-- > 0;) {   // the first is drawn last, on top
-            if (cfg_.shapes[k].on && !shapeLayers_[k].records.empty()) {
-                PaintShapeLayer(cg, shapeLayers_[k], cfg_.shapes[k].rgb, local, rx, ry, world);
-            }
-        }
-        c.z = z;
-        c.scale = scale_;
-        c.w = w;
-        c.h = h;
-        c.version = shapeVersion_;
-        c.ox = rx;
-        c.oy = ry;
     }
+    if (c.bmp == nullptr) { return; }
+    // The picture's pixels are k times as large now after a zoom (or a change of scale).
+    const double k = std::ldexp(1.0, want.z - c.view.z) * static_cast<double>(scale_ / c.view.scale);
+    const double x = r.X + want.ox - c.view.ox * k, y = r.Y + want.oy - c.view.oy * k;
     const InterpolationMode was = g.GetInterpolationMode();
-    g.SetInterpolationMode(InterpolationModeNearestNeighbor);   // pixel for pixel
-    g.DrawImage(c.bmp.get(), static_cast<REAL>(std::round(r.X + rx - c.ox)), static_cast<REAL>(std::round(r.Y + ry - c.oy)),
-                static_cast<REAL>(w), static_cast<REAL>(h));
+    g.SetInterpolationMode(InterpolationModeNearestNeighbor);   // pixel for pixel, or roughly until the new one comes
+    if (k == 1.0) {
+        g.DrawImage(c.bmp.get(), static_cast<REAL>(std::round(x)), static_cast<REAL>(std::round(y)), static_cast<REAL>(c.view.w),
+                    static_cast<REAL>(c.view.h));
+    } else {
+        g.DrawImage(c.bmp.get(), RectF(static_cast<REAL>(x), static_cast<REAL>(y), static_cast<REAL>(c.view.w * k),
+                                       static_cast<REAL>(c.view.h * k)));
+    }
     g.SetInterpolationMode(was);
 }
 
-// One layer, in each copy of the world the view shows (it repeats east-west).
-// Its shapes are gathered into one path, drawn in a call whenever it grows
-// large and at the end: for a road layer of 100,000 short segments this is
-// about nine times faster than a call for each (measured 28 Nov 2026).
-void App::PaintShapeLayer(Graphics& g, const shapes::Layer& layer, uint32_t rgb, const RectF& r, double ox, double oy, double world) {
-    assert(world > 0.0 && layer.xy.size() % 2 == 0);
-    const auto R = static_cast<BYTE>(rgb >> 16), G = static_cast<BYTE>(rgb >> 8), B = static_cast<BYTE>(rgb);
-    Pen pen(Color(255, R, G, B), 1.5f * scale_);
-    pen.SetLineJoin(LineJoinRound);
-    SolidBrush fill(Color(48, R, G, B));
-    SolidBrush dot(Color(255, R, G, B));
-    const REAL rad = 2.5f * scale_;
-    const double pad = 8.0 * static_cast<double>(scale_) / world;   // a line's width and a dot, as world fractions
-    const double fx0 = (r.X - ox) / world - pad, fx1 = (r.X + r.Width - ox) / world + pad;
-    const double fy0 = (r.Y - oy) / world - pad, fy1 = (r.Y + r.Height - oy) / world + pad;
-    const RectF view(r.X - 64.0f, r.Y - 64.0f, r.Width + 128.0f, r.Height + 128.0f);
-    auto seen = [&](const shapes::Box& b, double shift) {
-        return b.x0 + shift <= fx1 && b.x1 + shift >= fx0 && b.y0 <= fy1 && b.y1 >= fy0;
-    };
-    GraphicsPath path(FillModeAlternate);   // a polygon's holes stay holes
-    auto draw = [&] {
-        if (path.GetPointCount() == 0) { return; }
-        if (layer.kind == shapes::Kind::Point) {
-            g.FillPath(&dot, &path);
-        } else {
-            if (layer.kind == shapes::Kind::Polygon) { g.FillPath(&fill, &path); }
-            g.DrawPath(&pen, &path);
-        }
-        path.Reset();
-        path.SetFillMode(FillModeAlternate);
-    };
-    const int c0 = static_cast<int>(std::floor(fx0)) - 1;
-    for (int copy = c0; copy <= static_cast<int>(std::floor(fx1)) && copy - c0 < 4; ++copy) {
-        if (!seen(layer.box, copy)) { continue; }
-        const double sx = ox + copy * world;
-        for (const shapes::Record& rec : layer.records) {
-            if (!seen(rec.box, copy)) { continue; }
-            for (uint32_t pi = rec.firstPart; pi < rec.firstPart + rec.partCount; ++pi) {
-                const shapes::Part& part = layer.parts[pi];
-                const float* xy = layer.xy.data() + 2 * size_t{ part.first };
-                if (layer.kind == shapes::Kind::Line) {
-                    AddLinePart(path, xy, part.count, sx, oy, world, view, shapePts_);
-                } else if (layer.kind == shapes::Kind::Polygon) {
-                    AddRing(path, xy, part.count, sx, oy, world, shapePts_);
-                } else {
-                    for (uint32_t q = 0; q < part.count; ++q) {
-                        path.AddEllipse(static_cast<REAL>(sx + xy[2 * q] * world) - rad, static_cast<REAL>(oy + xy[2 * q + 1] * world) - rad,
-                                        2.0f * rad, 2.0f * rad);
-                    }
-                }
-            }
-            if (path.GetPointCount() > 65536) { draw(); }   // between shapes, so a polygon's rings stay together
-        }
+ShapeJob App::ShapeJobFor(const ShapeView& view) const {
+    assert(view.w > 0 && view.h > 0 && cfg_.shapeCount <= kMaxShapeLayers);
+    ShapeJob job;
+    job.view = view;
+    for (size_t k = cfg_.shapeCount; k-- > 0;) {   // bottom first: the first in the list is drawn last, on top
+        if (!cfg_.shapes[k].on || shapeLayers_[k].records.empty()) { continue; }
+        job.layers[job.count] = &shapes::ForZoom(shapeLayers_[k], view.z);
+        job.rgb[job.count] = cfg_.shapes[k].rgb;
+        ++job.count;
     }
-    draw();
+    return job;
 }
+
 
 std::wstring App::MapCredit() const {
     std::wstring t = kCreditOsm;

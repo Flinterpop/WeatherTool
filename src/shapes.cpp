@@ -208,6 +208,85 @@ void ToMercator(Layer& layer) {
     assert(layer.box.x0 <= layer.box.x1 && layer.box.y0 <= layer.box.y1);
 }
 
+namespace {
+
+// One line or ring of `in` onto `out`, thinned; false (and nothing added) when nothing is left of it.
+bool SimplifyPart(const float* xy, uint32_t count, size_t minPts, float tol, Layer& out) {
+    assert(xy != nullptr && tol > 0.0f);
+    if (count < minPts) { return false; }
+    float x0 = xy[0], x1 = xy[0], y0 = xy[1], y1 = xy[1];
+    for (uint32_t k = 1; k < count; ++k) {
+        x0 = std::min(x0, xy[2 * k]);
+        x1 = std::max(x1, xy[2 * k]);
+        y0 = std::min(y0, xy[2 * k + 1]);
+        y1 = std::max(y1, xy[2 * k + 1]);
+    }
+    if (x1 - x0 < tol && y1 - y0 < tol) { return false; }
+    const size_t start = out.xy.size();
+    out.xy.push_back(xy[0]);
+    out.xy.push_back(xy[1]);
+    for (uint32_t k = 1; k < count; ++k) {
+        const float x = xy[2 * k], y = xy[2 * k + 1];
+        const bool close = std::fabs(x - out.xy[out.xy.size() - 2]) < tol && std::fabs(y - out.xy.back()) < tol;
+        if (close && k + 1 < count) { continue; }
+        out.xy.push_back(x);
+        out.xy.push_back(y);
+    }
+    const size_t n = (out.xy.size() - start) / 2;
+    if (n < minPts) {
+        out.xy.resize(start);
+        return false;
+    }
+    out.parts.push_back(Part{ static_cast<uint32_t>(start / 2), static_cast<uint32_t>(n) });
+    return true;
+}
+
+} // namespace
+
+Layer Simplify(const Layer& in, float tol) {
+    assert(tol > 0.0f && in.xy.size() % 2 == 0);
+    Layer out;
+    out.kind = in.kind;
+    out.box = in.box;
+    if (in.kind == Kind::Point) {
+        out.xy = in.xy;
+        out.parts = in.parts;
+        out.records = in.records;
+        return out;
+    }
+    const size_t minPts = in.kind == Kind::Polygon ? 4 : 2;   // a ring: three corners and back to the first
+    for (const Record& rec : in.records) {
+        Record r{ static_cast<uint32_t>(out.parts.size()), 0, rec.box };
+        for (uint32_t pi = rec.firstPart; pi < rec.firstPart + rec.partCount && pi < in.parts.size(); ++pi) {
+            const Part& p = in.parts[pi];
+            if (size_t{ p.first } + p.count > in.Points()) { continue; }
+            if (SimplifyPart(in.xy.data() + 2 * size_t{ p.first }, p.count, minPts, tol, out)) { ++r.partCount; }
+        }
+        if (r.partCount > 0) { out.records.push_back(r); }
+    }
+    assert(out.Points() <= in.Points());
+    return out;
+}
+
+void BuildLods(Layer& layer) {
+    layer.lods.clear();
+    if (layer.kind == Kind::Point) { return; }
+    std::vector<Layer> lods(kLodCount);
+    const Layer* finer = &layer;
+    for (size_t k = kLodCount; k-- > 0;) {
+        const int z = kLodMinZoom + static_cast<int>(k) * kLodStep;
+        const float tol = static_cast<float>(0.5 / slippy::WorldSize(z));   // half a map pixel, as a world fraction
+        lods[k] = Simplify(*finer, tol);
+        finer = &lods[k];
+    }
+    layer.lods = std::move(lods);
+}
+
+const Layer& ForZoom(const Layer& layer, int z) {
+    if (layer.lods.size() != kLodCount || z < kLodMinZoom || z > kLodMaxZoom) { return layer; }
+    return layer.lods[static_cast<size_t>(z - kLodMinZoom + kLodStep - 1) / kLodStep];   // this zoom's, or the next one in
+}
+
 std::wstring NameOf(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
     std::wstring n = slash == std::wstring::npos ? path : path.substr(slash + 1);

@@ -11,6 +11,7 @@
 #include "dialogs.h"
 #include "fetcher.h"
 #include "radar.h"
+#include "shapedraw.h"
 #include "shapes.h"
 #include "tiles.h"
 #include "update.h"
@@ -81,8 +82,7 @@ private:
     void BuildShapeMenu();
     void SaveShapeLayers();
     void PaintShapes(Gdiplus::Graphics& g, const Gdiplus::RectF& r, double ox, double oy);
-    void PaintShapeLayer(Gdiplus::Graphics& g, const shapes::Layer& layer, uint32_t rgb, const Gdiplus::RectF& r, double ox,
-                         double oy, double world);
+    ShapeJob ShapeJobFor(const ShapeView& view) const;   // the layers shown, bottom first, for shapePainter_
     std::wstring MapCredit() const;
     radar::Source RadarSource() const { return static_cast<radar::Source>(cfg_.state.radarSrc); }
     void InvalidateMap();   // the map and its age label
@@ -195,6 +195,7 @@ private:
     HDC     memDC_  = nullptr;
     HBITMAP memBmp_ = nullptr;
     HGDIOBJ oldBmp_ = nullptr;
+    std::unique_ptr<Gdiplus::Bitmap> memImage_;   // the same pixels as memBmp_, for GDI+ to draw on directly
     int     bufW_ = 0;
     int     bufH_ = 0;
 
@@ -237,16 +238,13 @@ private:
     AlertPanel    alertPanel_;
     std::array<shapes::Layer, kMaxShapeLayers> shapeLayers_{};   // as cfg_.shapes; empty when it could not be read
     std::array<std::wstring, kMaxShapeLayers>  shapeErrors_{};   // why not
-    std::vector<Gdiplus::PointF> shapePts_;                      // PaintShapeLayer's scratch, kept between paints
     uint64_t shapeVersion_ = 0;                                  // + 1 whenever a layer, its colour or the order changes
     struct ShapeCache {                                          // the layers as last drawn (PaintShapes)
         std::unique_ptr<Gdiplus::Bitmap> bmp;
-        int      z = -1, w = 0, h = 0;
-        float    scale = 0.0f;
-        uint64_t version = 0;
-        double   ox = 0.0, oy = 0.0;                             // the map's origin in the picture
+        ShapeView view;
     };
-    ShapeCache shapeCache_;
+    ShapeCache   shapeCache_;
+    ShapePainter shapePainter_;                                  // the next picture, a slice each paint
     std::array<COLORREF, 16>     customColours_{};               // the colour dialog's own row
     struct Marker { RECT hit; size_t index; };
     std::array<Marker, kMaxLocations> markers_{};

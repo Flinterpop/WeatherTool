@@ -50,6 +50,7 @@ add_executable(WeatherTool WIN32
     src/chart.cpp
     src/dialogs.cpp
     src/fetcher.cpp
+    src/shapedraw.cpp
     src/tiles.cpp
     src/updater.cpp
     src/WeatherTool.rc
